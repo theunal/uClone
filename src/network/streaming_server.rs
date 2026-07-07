@@ -152,3 +152,22 @@ async fn send_incremental_clone(
     log::info!("Incremental clone sent ({} changed blocks)", total_changed);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_server_new() {
+        let server = StreamingServer::new("0.0.0.0:9999", 5);
+        assert_eq!(server.listen_addr, "0.0.0.0:9999");
+        assert_eq!(server.max_clients, 5);
+    }
+
+    #[test]
+    fn test_server_debug_default_fields() {
+        let server = StreamingServer::new("127.0.0.1:8080", 10);
+        assert_eq!(server.listen_addr, "127.0.0.1:8080");
+        assert_eq!(server.max_clients, 10);
+    }
+}

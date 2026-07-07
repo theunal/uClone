@@ -1,8 +1,7 @@
 [package]
-name = "uclone"
-version = "0.2.0"
+name = "disk_cloner"
+version = "1.0.0"
 edition = "2021"
-description = "High-performance cross-platform disk cloning tool with smart block analysis"
 
 [dependencies]
 tokio = { version = "1", features = ["full", "rt-multi-thread"] }
@@ -17,9 +16,7 @@ argon2 = "0.5"
 libc = "0.2"
 anyhow = "1.0"
 thiserror = "1.0"
-color-eyre = "0.6"
 clap = { version = "4", features = ["derive"] }
-indicatif = "0.17"
 log = "0.4"
 env_logger = "0.11"
 aligned = "0.4"
@@ -36,8 +33,6 @@ windows-drives = "0.5"
 winapi = { version = "0.3", features = ["fileapi"] }
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["async_tokio"] }
-rand = "0.8"
 tempfile = "3.8"
 
 [[bench]]

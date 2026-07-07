@@ -33,7 +33,7 @@ fn detect_fs_type_raw(sector: &[u8]) -> FileSystemType {
     if sector.len() < 512 {
         return FileSystemType::Unknown;
     }
-    if &sector[0x03..0x08] == b"NTFS" {
+    if &sector[0x03..0x07] == b"NTFS" {
         return FileSystemType::Ntfs;
     }
     let magic = u16::from_le_bytes([sector[0x38], sector[0x39]]);
@@ -145,4 +145,72 @@ fn scan_gpt(disk_path: &str) -> Result<Vec<PartitionInfo>> {
         });
     }
     Ok(partitions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_fs_type_raw_ntfs() {
+        let mut sector = [0u8; 512];
+        sector[0x03..0x07].copy_from_slice(b"NTFS");
+        assert_eq!(detect_fs_type_raw(&sector), FileSystemType::Ntfs);
+    }
+
+    #[test]
+    fn test_detect_fs_type_raw_ext4() {
+        let mut sector = [0u8; 512];
+        sector[0x38..0x3A].copy_from_slice(&[0x53, 0xEF]);
+        assert_eq!(detect_fs_type_raw(&sector), FileSystemType::Ext4);
+    }
+
+    #[test]
+    fn test_detect_fs_type_raw_unknown() {
+        let sector = [0u8; 512];
+        assert_eq!(detect_fs_type_raw(&sector), FileSystemType::Unknown);
+    }
+
+    #[test]
+    fn test_detect_fs_type_raw_short_buffer() {
+        let sector = [0u8; 100];
+        assert_eq!(detect_fs_type_raw(&sector), FileSystemType::Unknown);
+    }
+
+    #[test]
+    fn test_mbr_partition_type_is_gpt() {
+        assert!(mbr_partition_type_is_gpt(0xEE));
+        assert!(!mbr_partition_type_is_gpt(0x00));
+        assert!(!mbr_partition_type_is_gpt(0x83));
+        assert!(!mbr_partition_type_is_gpt(0x07));
+    }
+
+    #[test]
+    fn test_partition_info_struct() {
+        let info = PartitionInfo {
+            index: 1,
+            start_lba: 2048,
+            end_lba: 1000000,
+            size_bytes: (1000000 - 2048 + 1) * 512,
+            partition_type: "0x07".to_string(),
+            fs_type: FileSystemType::Ntfs,
+        };
+        assert_eq!(info.index, 1);
+        assert_eq!(info.start_lba, 2048);
+        assert_eq!(info.fs_type, FileSystemType::Ntfs);
+    }
+
+    #[test]
+    fn test_partition_scheme_debug() {
+        assert_eq!(format!("{:?}", PartitionScheme::Mbr), "Mbr");
+        assert_eq!(format!("{:?}", PartitionScheme::Gpt), "Gpt");
+        assert_eq!(format!("{:?}", PartitionScheme::Unknown), "Unknown");
+    }
+
+    #[test]
+    fn test_filesystem_type_partial_eq() {
+        assert_eq!(FileSystemType::Ntfs, FileSystemType::Ntfs);
+        assert_ne!(FileSystemType::Ntfs, FileSystemType::Ext4);
+        assert_ne!(FileSystemType::Fat32, FileSystemType::Unknown);
+    }
 }

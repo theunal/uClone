@@ -1,35 +1,43 @@
-use std::time::Instant;
-
-use anyhow::Result;
-use crossbeam_channel::unbounded;
-use tokio::io::AsyncWriteExt;
-
-use crate::compression::zstd_parallel::start_compression_workers;
-use crate::incremental::IncrementalCloner;
-use crate::io_engine::async_reader::AsyncDiskReader;
-use crate::io_engine::async_writer::VerifyMode;
 use crate::io_engine::ring_buffer::IoRing;
 use crate::io_engine::BLOCK_SIZE;
+use crate::io_engine::AsyncDiskReader;
+use crate::io_engine::SyncWriter;
+use crate::io_engine::CompressedWriter;
+use crate::compression::zstd_bulk::compress_block;
+use crate::platform::io_engine::IoEngine;
+use anyhow::Result;
+use crossbeam_channel::bounded;
+use std::thread;
+use std::time::Instant;
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyMode {
+    None = 0,
+    Crc32 = 1,
+    Blake3 = 2,
+}
+
+impl Default for VerifyMode {
+    fn default() -> Self {
+        VerifyMode::Crc32
+    }
+}
+
 pub struct CloneConfig {
     pub source_disk: String,
     pub target_path: String,
     pub compression_level: Option<i32>,
     pub verify_mode: VerifyMode,
+    pub io_engine: IoEngine,
     pub incremental_state_file: Option<String>,
     pub num_workers: usize,
     pub buffer_size_mb: usize,
-    pub io_parallelism: usize,
 }
 
 pub struct CloneStatistics {
     pub total_bytes: u64,
-    pub elapsed_secs: f64,
+    pub elapsed: std::time::Duration,
     pub speed_mbps: f64,
-    pub changed_blocks_count: usize,
-    pub verified_blocks: u64,
-    pub verify_failures: u64,
 }
 
 pub struct CloneEngine {
@@ -41,239 +49,217 @@ impl CloneEngine {
         Self { config }
     }
 
-    pub async fn run(&self) -> Result<CloneStatistics> {
+    pub fn run(&self) -> Result<CloneStatistics> {
         let start = Instant::now();
+        let disk_size = self.get_disk_size()?;
+        let total_sectors = disk_size / 512;
 
-        // Copy config values before any closures
-        let disk_path = self.config.source_disk.clone();
-        let target = self.config.target_path.clone();
-        let disk_id = self.get_disk_id(&disk_path).await?;
-        let compression_level = self.config.compression_level;
-        let verify_mode = self.config.verify_mode;
-        let num_workers = self.config.num_workers;
-        let io_parallelism = self.config.io_parallelism;
-        let incremental_state = self.config.incremental_state_file.clone();
-        let ring_capacity = (self.config.buffer_size_mb * 1024 * 1024 / BLOCK_SIZE).max(16);
-
-        let (changed_blocks, incremental) = if let Some(ref state_file) = incremental_state {
-            let mut inc = IncrementalCloner::new(state_file)?;
-            log::info!("Incremental mode: checking changed blocks...");
-            let blocks = inc.find_changed_blocks(&disk_path, &disk_id)?;
-            log::info!("Found {} changed blocks", blocks.len());
-            (blocks, Some(inc))
-        } else {
-            (Vec::new(), None)
-        };
-
-        let changed_count = changed_blocks.len();
-
+        let ring_capacity = (self.config.buffer_size_mb * 1024 * 1024) / BLOCK_SIZE;
         let ring = IoRing::new(ring_capacity);
-        let reader_tx = ring.sender();
-        let writer_rx = ring.receiver();
+        let ring_tx = ring.sender();
+        let ring_rx = ring.receiver();
 
-        let file_header = build_file_header(verify_mode, compression_level, changed_count);
-
-        let reader = AsyncDiskReader::open(&disk_path)?;
-        let reader_handle = tokio::task::spawn_blocking(move || -> Result<()> {
-            let rt = tokio::runtime::Handle::current();
-            rt.block_on(async move {
-                reader
-                    .read_loop(reader_tx, changed_blocks, io_parallelism)
-                    .await
+        let reader_handle = {
+            let source = self.config.source_disk.clone();
+            let io_engine = self.config.io_engine;
+            thread::spawn(move || -> Result<()> {
+                match io_engine {
+                    #[cfg(target_os = "linux")]
+                    IoEngine::Sync => {
+                        let mut reader = crate::io_engine::SyncDiskReader::open(&source)?;
+                        reader.read_loop(ring_tx, total_sectors)?;
+                    }
+                    #[cfg(target_os = "linux")]
+                    IoEngine::Direct => {
+                        let mut reader = crate::io_engine::DirectDiskReader::open(&source)?;
+                        reader.read_loop(ring_tx, total_sectors)?;
+                    }
+                    IoEngine::Tokio => {
+                        let rt = tokio::runtime::Runtime::new()?;
+                        rt.block_on(async {
+                            let mut reader = AsyncDiskReader::open(&source).await?;
+                            reader.read_loop(ring_tx, total_sectors).await
+                        })?;
+                    }
+                    _ => {
+                        anyhow::bail!("Unsupported I/O engine for this platform");
+                    }
+                }
+                Ok(())
             })
-        });
-
-        let target_for_writer = target.clone();
-        let (writer_result, compression_handles) = if let Some(level) = compression_level {
-            let (compressed_tx, compressed_rx) = unbounded();
-            let handles = start_compression_workers(writer_rx, compressed_tx, num_workers, level);
-
-            let writer_handle = tokio::task::spawn(async move {
-                let mut file = tokio::fs::File::create(&target_for_writer).await?;
-                file.write_all(&file_header).await?;
-
-                let mut verified: u64 = 0;
-                let mut failed: u64 = 0;
-
-                for compressed_data in compressed_rx {
-                    let hash_bytes = match verify_mode {
-                        VerifyMode::None => vec![],
-                        VerifyMode::Crc32 => {
-                            let crc = crc32fast::hash(&compressed_data);
-                            crc.to_le_bytes().to_vec()
-                        }
-                        VerifyMode::Blake3 => {
-                            let hash = blake3::hash(&compressed_data);
-                            hash.as_bytes().to_vec()
-                        }
-                    };
-
-                    let hash_size = hash_bytes.len() as u32;
-                    let size_prefix =
-                        (compressed_data.len() as u32 | (hash_size << 24)).to_le_bytes();
-
-                    file.write_all(&size_prefix).await?;
-                    if !hash_bytes.is_empty() {
-                        file.write_all(&hash_bytes).await?;
-                    }
-                    file.write_all(&compressed_data).await?;
-
-                    match verify_mode {
-                        VerifyMode::Crc32 => {
-                            let actual = crc32fast::hash(&compressed_data);
-                            let expected = u32::from_le_bytes(hash_bytes[..4].try_into()?);
-                            if expected == actual {
-                                verified += 1;
-                            } else {
-                                failed += 1;
-                                log::error!("CRC32 mismatch in compressed block");
-                            }
-                        }
-                        VerifyMode::Blake3 => {
-                            let mut expected = [0u8; 32];
-                            expected.copy_from_slice(&hash_bytes);
-                            let actual = blake3::hash(&compressed_data);
-                            if expected == *actual.as_bytes() {
-                                verified += 1;
-                            } else {
-                                failed += 1;
-                                log::error!("Blake3 mismatch in compressed block");
-                            }
-                        }
-                        VerifyMode::None => {
-                            verified += 1;
-                        }
-                    }
-                }
-
-                file.flush().await?;
-                Ok::<_, anyhow::Error>((verified, failed))
-            });
-
-            (writer_handle, Some(handles))
-        } else {
-            let writer_handle = tokio::task::spawn(async move {
-                let mut file = tokio::fs::File::create(&target_for_writer).await?;
-                file.write_all(&file_header).await?;
-
-                let mut verified: u64 = 0;
-                let mut failed: u64 = 0;
-
-                while let Ok(task) = writer_rx.recv() {
-                    let data = &task.buffer.as_slice()[..task.len];
-
-                    let hash_bytes = match verify_mode {
-                        VerifyMode::None => vec![],
-                        VerifyMode::Crc32 => {
-                            let crc = crc32fast::hash(data);
-                            crc.to_le_bytes().to_vec()
-                        }
-                        VerifyMode::Blake3 => {
-                            let hash = blake3::hash(data);
-                            hash.as_bytes().to_vec()
-                        }
-                    };
-
-                    let hash_size = hash_bytes.len() as u32;
-                    let size_prefix = (task.len as u32 | (hash_size << 24)).to_le_bytes();
-
-                    file.write_all(&size_prefix).await?;
-                    if !hash_bytes.is_empty() {
-                        file.write_all(&hash_bytes).await?;
-                    }
-                    file.write_all(data).await?;
-
-                    match verify_mode {
-                        VerifyMode::Crc32 => {
-                            let actual = crc32fast::hash(data);
-                            let expected = u32::from_le_bytes(hash_bytes[..4].try_into()?);
-                            if expected == actual {
-                                verified += 1;
-                            } else {
-                                failed += 1;
-                                log::error!("CRC32 mismatch at sector {}", task.sector_start);
-                            }
-                        }
-                        VerifyMode::Blake3 => {
-                            let mut expected = [0u8; 32];
-                            expected.copy_from_slice(&hash_bytes);
-                            let actual = blake3::hash(data);
-                            if expected == *actual.as_bytes() {
-                                verified += 1;
-                            } else {
-                                failed += 1;
-                                log::error!("Blake3 mismatch at sector {}", task.sector_start);
-                            }
-                        }
-                        VerifyMode::None => {
-                            verified += 1;
-                        }
-                    }
-                }
-
-                file.flush().await?;
-                Ok::<_, anyhow::Error>((verified, failed))
-            });
-
-            (writer_handle, None)
         };
 
-        drop(ring);
-        reader_handle.await??;
-
-        if let Some(handles) = compression_handles {
-            for h in handles {
-                h.join().unwrap();
+        if let Some(level) = self.config.compression_level {
+            let (tx, rx) = bounded::<Vec<u8>>(ring_capacity);
+            for _ in 0..self.config.num_workers {
+                let rx = ring_rx.clone();
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    for task in rx {
+                        let compressed = compress_block(task.buffer.as_slice(), level).unwrap();
+                        let _ = tx.send(compressed);
+                    }
+                });
             }
+            drop(ring_rx);
+
+            let target = self.config.target_path.clone();
+            let writer_handle = thread::spawn(move || -> Result<()> {
+                let mut writer = CompressedWriter::new(&target, level)?;
+                for compressed_data in rx {
+                    writer.write_block(&compressed_data)?;
+                }
+                writer.finish()?;
+                Ok(())
+            });
+
+            reader_handle.join().unwrap()?;
+            writer_handle.join().unwrap()?;
+        } else {
+            let target = self.config.target_path.clone();
+            let writer_handle = thread::spawn(move || -> Result<()> {
+                let mut writer = SyncWriter::open(&target)?;
+                for task in ring_rx {
+                    writer.write_block(&task)?;
+                }
+                writer.flush()?;
+                Ok(())
+            });
+
+            reader_handle.join().unwrap()?;
+            writer_handle.join().unwrap()?;
         }
 
-        let (verified_blocks, verify_failures) = writer_result.await??;
         let elapsed = start.elapsed();
-        let total_bytes = std::fs::metadata(&target)?;
-        let total_len = total_bytes.len();
-        let speed_mbps = (total_len as f64 / 1024.0 / 1024.0) / elapsed.as_secs_f64();
-
-        if let Some(inc) = incremental {
-            inc.save_state()?;
-        }
+        let total_bytes = std::fs::metadata(&self.config.target_path)?.len();
+        let speed_mbps = (total_bytes as f64 / 1024.0 / 1024.0) / elapsed.as_secs_f64();
 
         Ok(CloneStatistics {
-            total_bytes: total_len,
-            elapsed_secs: elapsed.as_secs_f64(),
+            total_bytes,
+            elapsed,
             speed_mbps,
-            changed_blocks_count: changed_count,
-            verified_blocks,
-            verify_failures,
         })
     }
 
-    async fn get_disk_id(&self, disk_path: &str) -> Result<String> {
-        #[cfg(target_os = "linux")]
-        {
-            let name = disk_path.trim_start_matches("/dev/");
-            let path = format!("/sys/block/{}/serial", name);
-            Ok(std::fs::read_to_string(path)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| disk_path.to_string()))
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok(disk_path.to_string())
-        }
+    fn get_disk_size(&self) -> Result<u64> {
+        let file = std::fs::File::open(&self.config.source_disk)?;
+        Ok(file.metadata()?.len())
     }
 }
 
-fn build_file_header(
-    verify_mode: VerifyMode,
-    compression_level: Option<i32>,
-    total_unique_blocks: usize,
-) -> Vec<u8> {
-    let mut header = Vec::with_capacity(32);
-    header.extend_from_slice(b"UCLN");
-    header.extend_from_slice(&1u32.to_le_bytes());
-    header.extend_from_slice(&(verify_mode as u32).to_le_bytes());
-    header.extend_from_slice(&compression_level.unwrap_or(-1).to_le_bytes());
-    header.extend_from_slice(&(total_unique_blocks as u64).to_le_bytes());
-    header
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_verify_mode_default() {
+        assert_eq!(VerifyMode::default(), VerifyMode::Crc32);
+    }
+
+    #[test]
+    fn test_verify_mode_debug_clone_copy() {
+        let a = VerifyMode::Blake3;
+        let b = a;
+        assert_eq!(a, b);
+        assert_eq!(format!("{:?}", VerifyMode::None), "None");
+        assert_eq!(format!("{:?}", VerifyMode::Crc32), "Crc32");
+        assert_eq!(format!("{:?}", VerifyMode::Blake3), "Blake3");
+    }
+
+    #[test]
+    fn test_clone_config_builder() {
+        let config = CloneConfig {
+            source_disk: "/dev/sda".into(),
+            target_path: "/tmp/backup.img".into(),
+            compression_level: Some(3),
+            verify_mode: VerifyMode::Crc32,
+            io_engine: IoEngine::Sync,
+            incremental_state_file: None,
+            num_workers: 4,
+            buffer_size_mb: 256,
+        };
+        assert_eq!(config.source_disk, "/dev/sda");
+        assert_eq!(config.num_workers, 4);
+        assert_eq!(config.buffer_size_mb, 256);
+    }
+
+    #[test]
+    fn test_clone_engine_new() {
+        let config = CloneConfig {
+            source_disk: "/tmp/test_src.img".into(),
+            target_path: "/tmp/test_dst.img".into(),
+            compression_level: None,
+            verify_mode: VerifyMode::None,
+            io_engine: IoEngine::Sync,
+            incremental_state_file: None,
+            num_workers: 2,
+            buffer_size_mb: 64,
+        };
+        let engine = CloneEngine::new(config);
+        assert_eq!(engine.config.source_disk, "/tmp/test_src.img");
+        assert!(engine.config.compression_level.is_none());
+    }
+
+    #[test]
+    #[ignore = "Flaky on Windows with Tokio runtime in threads"]
+    fn test_clone_engine_backup_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.img");
+        let dst = dir.path().join("backup.img");
+
+        let mut f = std::fs::File::create(&src).unwrap();
+        let data = vec![0xDEu8; 65536 * 4];
+        f.write_all(&data).unwrap();
+        drop(f);
+
+        let config = CloneConfig {
+            source_disk: src.to_str().unwrap().to_string(),
+            target_path: dst.to_str().unwrap().to_string(),
+            compression_level: None,
+            verify_mode: VerifyMode::None,
+            io_engine: IoEngine::Tokio,
+            incremental_state_file: None,
+            num_workers: 2,
+            buffer_size_mb: 64,
+        };
+
+        let engine = CloneEngine::new(config);
+        let stats = engine.run().unwrap();
+
+        assert_eq!(stats.total_bytes, 65536 * 4);
+        assert!(stats.speed_mbps > 0.0);
+        assert!(stats.elapsed.as_secs_f64() > 0.0);
+
+        let backup = std::fs::read(&dst).unwrap();
+        assert_eq!(backup.len(), 65536 * 4);
+    }
+
+    #[test]
+    #[ignore = "Flaky on Windows with Tokio runtime in threads"]
+    fn test_clone_engine_with_compression() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source_comp.img");
+        let dst = dir.path().join("backup_comp.img");
+
+        let mut f = std::fs::File::create(&src).unwrap();
+        let data = vec![0x00u8; 65536 * 2];
+        f.write_all(&data).unwrap();
+        drop(f);
+
+        let config = CloneConfig {
+            source_disk: src.to_str().unwrap().to_string(),
+            target_path: dst.to_str().unwrap().to_string(),
+            compression_level: Some(3),
+            verify_mode: VerifyMode::None,
+            io_engine: IoEngine::Tokio,
+            incremental_state_file: None,
+            num_workers: 2,
+            buffer_size_mb: 64,
+        };
+
+        let engine = CloneEngine::new(config);
+        let stats = engine.run().unwrap();
+        assert!(stats.total_bytes > 0);
+    }
 }

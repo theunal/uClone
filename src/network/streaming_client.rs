@@ -96,3 +96,20 @@ impl StreamingClient {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_client_new() {
+        let client = StreamingClient::new("192.168.1.1:9999");
+        assert_eq!(client.server_addr, "192.168.1.1:9999");
+    }
+
+    #[test]
+    fn test_client_different_addr() {
+        let client = StreamingClient::new("localhost:5000");
+        assert_eq!(client.server_addr, "localhost:5000");
+    }
+}

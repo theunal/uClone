@@ -1,13 +1,19 @@
 pub mod aligned_buffer;
+pub mod ring_buffer;
+pub mod sync_reader;
+pub mod direct_reader;
 pub mod async_reader;
+pub mod sync_writer;
 pub mod async_writer;
 pub mod compressed_writer;
-pub mod encrypted_reader;
-pub mod encrypted_writer;
-pub mod ring_buffer;
 
 pub use aligned_buffer::{AlignedBuffer, BLOCK_SIZE};
+pub use ring_buffer::*;
+pub use sync_reader::SyncDiskReader;
 pub use async_reader::AsyncDiskReader;
-pub use async_writer::{AsyncWriter, VerifyMode};
+pub use sync_writer::SyncWriter;
+pub use async_writer::AsyncWriter;
 pub use compressed_writer::CompressedWriter;
-pub use ring_buffer::{BlockTask, IoRing};
+
+#[cfg(target_os = "linux")]
+pub use direct_reader::DirectDiskReader;

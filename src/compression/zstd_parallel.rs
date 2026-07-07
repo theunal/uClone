@@ -5,6 +5,9 @@ use zstd::bulk::{
     compress as zstd_compress, decompress as zstd_decompress, Compressor, Decompressor,
 };
 
+#[cfg(not(test))]
+use crate::io_engine::ring_buffer::BlockTask;
+#[cfg(test)]
 use crate::io_engine::ring_buffer::BlockTask;
 
 pub fn compress_block(data: &[u8], level: i32) -> Result<Vec<u8>> {
@@ -95,4 +98,78 @@ pub fn start_decompression_workers(
     }
 
     handles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io_engine::aligned_buffer::AlignedBuffer;
+    use crossbeam_channel::bounded;
+
+    fn make_task(data: &[u8], sector: u64) -> BlockTask {
+        let mut buf = AlignedBuffer::new();
+        buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+        BlockTask {
+            buffer: buf,
+            sector_start: sector,
+            len: data.len(),
+        }
+    }
+
+    #[test]
+    fn test_compress_decompress_block() {
+        let data = b"compress me!";
+        let compressed = compress_block(data, 3).unwrap();
+        let decompressed = decompress_block(&compressed, 65536).unwrap();
+        assert_eq!(decompressed, data);
+    }
+
+    #[test]
+    fn test_start_compression_workers() {
+        let (input_tx, input_rx) = bounded(64);
+        let (output_tx, output_rx) = bounded(64);
+
+        let handles = start_compression_workers(input_rx, output_tx, 2, 3);
+
+        let data = vec![0x42u8; 1024];
+        input_tx.send(make_task(&data, 0)).unwrap();
+        input_tx.send(make_task(&data, 1)).unwrap();
+        drop(input_tx);
+
+        let mut count = 0;
+        for _ in output_rx {
+            count += 1;
+        }
+        assert_eq!(count, 2);
+
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_start_decompression_workers() {
+        let data = b"decompress test data";
+        let compressed = compress_block(data, 3).unwrap();
+
+        let (input_tx, input_rx) = bounded(64);
+        let (output_tx, output_rx) = bounded(64);
+
+        let handles = start_decompression_workers(input_rx, output_tx, 2);
+
+        input_tx.send(compressed.clone()).unwrap();
+        input_tx.send(compressed.clone()).unwrap();
+        drop(input_tx);
+
+        let mut count = 0;
+        for decompressed in output_rx {
+            assert_eq!(&decompressed, data);
+            count += 1;
+        }
+        assert_eq!(count, 2);
+
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
 }

@@ -200,3 +200,64 @@ impl MigrationEngine {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dirty_tracker_new() {
+        let tracker = DirtyTracker::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(rt.block_on(tracker.len()), 0);
+    }
+
+    #[test]
+    fn test_dirty_tracker_mark_and_drain() {
+        let tracker = DirtyTracker::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            tracker.mark(1).await;
+            tracker.mark(2).await;
+            tracker.mark(3).await;
+            assert_eq!(tracker.len().await, 3);
+
+            let drained = tracker.drain().await;
+            assert_eq!(drained.len(), 3);
+            assert!(drained.contains(&1));
+            assert!(drained.contains(&2));
+            assert!(drained.contains(&3));
+
+            assert_eq!(tracker.len().await, 0);
+        });
+    }
+
+    #[test]
+    fn test_dirty_tracker_dedup() {
+        let tracker = DirtyTracker::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            tracker.mark(5).await;
+            tracker.mark(5).await;
+            tracker.mark(5).await;
+            assert_eq!(tracker.len().await, 1);
+        });
+    }
+
+    #[test]
+    fn test_migration_engine_new() {
+        let engine = MigrationEngine::new("/dev/sda", "/dev/sdb");
+        assert_eq!(engine.source, "/dev/sda");
+        assert_eq!(engine.target, "/dev/sdb");
+    }
+
+    #[test]
+    fn test_dirty_tracker_empty_drain() {
+        let tracker = DirtyTracker::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let drained = tracker.drain().await;
+            assert!(drained.is_empty());
+        });
+    }
+}

@@ -210,3 +210,86 @@ fn current_time() -> u64 {
         .unwrap()
         .as_secs()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_new_cloner_no_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("no_state.bin");
+        let cloner = IncrementalCloner::new(state_path.to_str().unwrap()).unwrap();
+        assert!(cloner.current_state.blocks.is_empty());
+        assert_eq!(cloner.current_state.block_size, 65536);
+    }
+
+    #[test]
+    fn test_new_cloner_with_invalid_path() {
+        let result = IncrementalCloner::new("/nonexistent/path/state.bin");
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_block_hash_serde() {
+        let hash = BlockHash {
+            start_sector: 100,
+            hash: [0xAB; 32],
+            timestamp: 1234567890,
+        };
+        let encoded = bincode::serialize(&hash).unwrap();
+        let decoded: BlockHash = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(decoded.start_sector, hash.start_sector);
+        assert_eq!(decoded.hash, hash.hash);
+        assert_eq!(decoded.timestamp, hash.timestamp);
+    }
+
+    #[test]
+    fn test_clone_state_serde() {
+        let state = CloneState {
+            source_disk_id: "disk-123".to_string(),
+            total_sectors: 1000,
+            block_size: 65536,
+            blocks: vec![BlockHash {
+                start_sector: 0,
+                hash: [0x42; 32],
+                timestamp: 100,
+            }],
+            last_clone_time: 200,
+        };
+        let encoded = bincode::serialize(&state).unwrap();
+        let decoded: CloneState = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(decoded.source_disk_id, "disk-123");
+        assert_eq!(decoded.blocks.len(), 1);
+    }
+
+    #[test]
+    fn test_save_and_load_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.bin");
+
+        {
+            let mut cloner = IncrementalCloner::new(state_path.to_str().unwrap()).unwrap();
+            cloner.current_state.source_disk_id = "test-disk".to_string();
+            cloner.current_state.total_sectors = 500;
+            cloner.current_state.blocks.push(BlockHash {
+                start_sector: 0,
+                hash: [0xFF; 32],
+                timestamp: 1000,
+            });
+            cloner.save_state().unwrap();
+        }
+
+        let cloner = IncrementalCloner::new(state_path.to_str().unwrap()).unwrap();
+        assert_eq!(cloner.current_state.source_disk_id, "test-disk");
+        assert_eq!(cloner.current_state.total_sectors, 500);
+        assert_eq!(cloner.current_state.blocks.len(), 1);
+        assert_eq!(cloner.current_state.blocks[0].start_sector, 0);
+    }
+
+    #[test]
+    fn test_current_time() {
+        let t = current_time();
+        assert!(t > 1_500_000_000);
+    }
+}

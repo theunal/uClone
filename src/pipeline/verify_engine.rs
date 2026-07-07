@@ -181,3 +181,133 @@ fn read_header(file: &mut File) -> Result<FileHeader> {
         compression_level,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Write, SeekFrom};
+
+    fn write_valid_header(file: &mut File, verify: u32, comp: i32, blocks: u64) {
+        file.write_all(b"UCLN").unwrap();
+        file.write_all(&1u32.to_le_bytes()).unwrap();
+        file.write_all(&verify.to_le_bytes()).unwrap();
+        file.write_all(&comp.to_le_bytes()).unwrap();
+        file.write_all(&blocks.to_le_bytes()).unwrap();
+    }
+
+    fn write_block(file: &mut File, verify_mode: VerifyMode, data: &[u8]) {
+        let hash_bytes = match verify_mode {
+            VerifyMode::None => vec![],
+            VerifyMode::Crc32 => crc32fast::hash(data).to_le_bytes().to_vec(),
+            VerifyMode::Blake3 => blake3::hash(data).as_bytes().to_vec(),
+        };
+        let hash_size = hash_bytes.len() as u32;
+        let size_prefix = (data.len() as u32 | (hash_size << 24)).to_le_bytes();
+        file.write_all(&size_prefix).unwrap();
+        if !hash_bytes.is_empty() {
+            file.write_all(&hash_bytes).unwrap();
+        }
+        file.write_all(data).unwrap();
+    }
+
+    #[test]
+    fn test_read_header_valid() {
+        let mut f = tempfile::tempfile().unwrap();
+        write_valid_header(&mut f, 1, 3, 100);
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let header = read_header(&mut f).unwrap();
+        assert_eq!(header.verify_mode, VerifyMode::Crc32);
+        assert_eq!(header.compression_level, Some(3));
+    }
+
+    #[test]
+    fn test_read_header_no_compression() {
+        let mut f = tempfile::tempfile().unwrap();
+        write_valid_header(&mut f, 0, -1, 0);
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let header = read_header(&mut f).unwrap();
+        assert_eq!(header.verify_mode, VerifyMode::None);
+        assert_eq!(header.compression_level, None);
+    }
+
+    #[test]
+    fn test_read_header_invalid_magic() {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(b"BADMAGIC").unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let result = read_header(&mut f);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_verify_engine_none_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.bin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        write_valid_header(&mut f, 0, -1, 0);
+        write_block(&mut f, VerifyMode::None, b"block1");
+        write_block(&mut f, VerifyMode::None, b"block2");
+        write_block(&mut f, VerifyMode::None, b"block3");
+        drop(f);
+
+        let engine = VerifyEngine::new(path.to_str().unwrap(), VerifyMode::None);
+        let report = engine.run().unwrap();
+        assert_eq!(report.total_blocks, 3);
+        assert_eq!(report.ok_blocks, 3);
+        assert_eq!(report.corrupt_blocks, 0);
+    }
+
+    #[test]
+    fn test_verify_engine_crc32() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup_crc.bin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        write_valid_header(&mut f, 1, -1, 0);
+        write_block(&mut f, VerifyMode::Crc32, b"data block");
+        drop(f);
+
+        let engine = VerifyEngine::new(path.to_str().unwrap(), VerifyMode::Crc32);
+        let report = engine.run().unwrap();
+        assert_eq!(report.total_blocks, 1);
+        assert_eq!(report.ok_blocks, 1);
+        assert_eq!(report.corrupt_blocks, 0);
+    }
+
+    #[test]
+    fn test_verify_engine_blake3() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup_blake3.bin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        write_valid_header(&mut f, 2, -1, 0);
+        write_block(&mut f, VerifyMode::Blake3, b"blake3 check");
+        drop(f);
+
+        let engine = VerifyEngine::new(path.to_str().unwrap(), VerifyMode::Blake3);
+        let report = engine.run().unwrap();
+        assert_eq!(report.total_blocks, 1);
+        assert_eq!(report.ok_blocks, 1);
+    }
+
+    #[test]
+    fn test_verify_engine_corrupted_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corrupt.bin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        write_valid_header(&mut f, 1, -1, 0);
+        write_block(&mut f, VerifyMode::Crc32, b"original data");
+        drop(f);
+
+        let content = std::fs::read(&path).unwrap();
+        let pos = content.len() - 5;
+        let mut corrupted = content.clone();
+        corrupted[pos] ^= 0xFF;
+        std::fs::write(&path, corrupted).unwrap();
+
+        let engine = VerifyEngine::new(path.to_str().unwrap(), VerifyMode::Crc32);
+        let report = engine.run().unwrap();
+        assert_eq!(report.total_blocks, 1);
+        assert_eq!(report.ok_blocks, 0);
+        assert_eq!(report.corrupt_blocks, 1);
+        assert!(report.first_error_offset.is_some());
+    }
+}

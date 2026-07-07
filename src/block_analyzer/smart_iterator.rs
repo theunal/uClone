@@ -166,3 +166,47 @@ impl Seek for SlicedFile {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_sliced_file_seek_start() {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(b"Hello, World!").unwrap();
+        let mut sliced = SlicedFile {
+            inner: f,
+            offset: 7,
+        };
+        let pos = sliced.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(pos, 7);
+        let mut buf = [0u8; 5];
+        sliced.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"World");
+    }
+
+    #[test]
+    fn test_allocated_range_struct() {
+        let r = AllocatedRange {
+            start_lba: 2048,
+            end_lba: 4096,
+            partition_index: 1,
+        };
+        assert_eq!(r.start_lba, 2048);
+        assert_eq!(r.end_lba, 4096);
+        assert_eq!(r.partition_index, 1);
+    }
+
+    #[test]
+    fn test_allocated_range_sort_order() {
+        let mut ranges = vec![
+            AllocatedRange { start_lba: 5000, end_lba: 6000, partition_index: 2 },
+            AllocatedRange { start_lba: 1000, end_lba: 2000, partition_index: 1 },
+        ];
+        ranges.sort_by_key(|r| r.start_lba);
+        assert_eq!(ranges[0].start_lba, 1000);
+        assert_eq!(ranges[1].start_lba, 5000);
+    }
+}

@@ -138,3 +138,89 @@ impl DynamicResizer {
         partition.size_bytes * 60 / 100
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_partitions() -> Vec<PartitionInfo> {
+        vec![
+            PartitionInfo {
+                index: 1,
+                start_lba: 2048,
+                end_lba: 100_000_000,
+                size_bytes: 99_998_000 * 512,
+                partition_type: "0x07".into(),
+                fs_type: FileSystemType::Ntfs,
+            },
+            PartitionInfo {
+                index: 2,
+                start_lba: 100_000_001,
+                end_lba: 200_000_000,
+                size_bytes: 100_000_000 * 512,
+                partition_type: "0x83".into(),
+                fs_type: FileSystemType::Ext4,
+            },
+        ]
+    }
+
+    #[test]
+    fn test_new() {
+        let parts = sample_partitions();
+        let resizer = DynamicResizer::new(parts.clone(), 500_000_000);
+        assert_eq!(resizer.source_partitions.len(), 2);
+        assert_eq!(resizer.target_total_sectors, 500_000_000);
+    }
+
+    #[test]
+    fn test_direct_copy_when_fits() {
+        let parts = sample_partitions();
+        let resizer = DynamicResizer::new(parts.clone(), 1_000_000_000);
+        let plan = resizer.calculate_resize_plan().unwrap();
+        assert_eq!(plan.len(), 2);
+        assert!(!plan[0].shrink_possible);
+    }
+
+    #[test]
+    fn test_insufficient_capacity_error() {
+        let parts = vec![PartitionInfo {
+            index: 1,
+            start_lba: 2048,
+            end_lba: 100_000_000,
+            size_bytes: 100_000_000 * 512,
+            partition_type: "0x07".into(),
+            fs_type: FileSystemType::Ntfs,
+        }];
+        let resizer = DynamicResizer::new(parts, 1000);
+        let result = resizer.calculate_resize_plan();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_estimate_partition_usage() {
+        let parts = sample_partitions();
+        let resizer = DynamicResizer::new(parts.clone(), 1_000_000_000);
+        let usage = resizer.estimate_total_used_bytes();
+        let expected = sample_partitions()
+            .iter()
+            .map(|p| p.size_bytes * 60 / 100)
+            .sum::<u64>();
+        assert_eq!(usage, expected);
+    }
+
+    #[test]
+    fn test_resized_partition_debug() {
+        let rp = ResizedPartition {
+            original_index: 1,
+            new_start_lba: 2048,
+            new_end_lba: 50_000_000,
+            size_bytes: 49_998_000 * 512,
+            fs_type: FileSystemType::Ntfs,
+            shrink_possible: true,
+        };
+        let debug = format!("{:?}", rp);
+        assert!(debug.contains("Ntfs"));
+        assert!(debug.contains("shrink_possible: true"));
+    }
+}
+

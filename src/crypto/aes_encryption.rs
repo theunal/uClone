@@ -55,3 +55,80 @@ impl CryptoEngine {
         Ok(plaintext)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_encrypt_decrypt_roundtrip() {
+        let password = "test-password-123";
+        let salt = CryptoEngine::generate_salt();
+        let data = b"Hello, AES-256-GCM encryption!";
+
+        let encrypted = CryptoEngine::encrypt(password, &salt, data).unwrap();
+        assert_ne!(encrypted, data);
+        assert!(encrypted.len() > 12);
+
+        let decrypted = CryptoEngine::decrypt(password, &salt, &encrypted).unwrap();
+        assert_eq!(decrypted, data);
+    }
+
+    #[test]
+    fn test_encrypt_decrypt_large_data() {
+        let password = "strong-password";
+        let salt = CryptoEngine::generate_salt();
+        let data = vec![0xABu8; 65536];
+
+        let encrypted = CryptoEngine::encrypt(password, &salt, &data).unwrap();
+        let decrypted = CryptoEngine::decrypt(password, &salt, &encrypted).unwrap();
+        assert_eq!(decrypted, data);
+    }
+
+    #[test]
+    fn test_wrong_password_fails() {
+        let password = "correct-horse-battery-staple";
+        let wrong_password = "wrong-password";
+        let salt = CryptoEngine::generate_salt();
+        let data = b"secret data";
+
+        let encrypted = CryptoEngine::encrypt(password, &salt, data).unwrap();
+        let result = CryptoEngine::decrypt(wrong_password, &salt, &encrypted);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_wrong_salt_fails() {
+        let password = "test-password";
+        let salt1 = CryptoEngine::generate_salt();
+        let salt2 = CryptoEngine::generate_salt();
+        let data = b"data";
+
+        let encrypted = CryptoEngine::encrypt(password, &salt1, data).unwrap();
+        let result = CryptoEngine::decrypt(password, &salt2, &encrypted);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_short_encrypted_data_fails() {
+        let salt = CryptoEngine::generate_salt();
+        let result = CryptoEngine::decrypt("password", &salt, &[1, 2, 3]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_derive_key_deterministic() {
+        let password = "test";
+        let salt = b"0123456789abcdef";
+        let key1 = CryptoEngine::derive_key(password, salt).unwrap();
+        let key2 = CryptoEngine::derive_key(password, salt).unwrap();
+        assert_eq!(key1, key2);
+    }
+
+    #[test]
+    fn test_generate_salt_unique() {
+        let salt1 = CryptoEngine::generate_salt();
+        let salt2 = CryptoEngine::generate_salt();
+        assert_ne!(salt1, salt2);
+    }
+}
